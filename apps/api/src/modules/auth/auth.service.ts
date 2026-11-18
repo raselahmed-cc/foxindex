@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { createHash, randomBytes } from 'node:crypto';
 import { and, desc, eq, gt, isNull } from 'drizzle-orm';
 import {
   accountApprovedEmail,
@@ -9,6 +10,8 @@ import {
   hashPassword,
   hashRefreshToken,
   managerAssignedEmail,
+  passwordChangedEmail,
+  passwordResetEmail,
   signAccessToken,
   verificationCodeEmail,
   verifyPassword,
@@ -25,7 +28,15 @@ import {
   EMAIL_VERIFICATION_CODE_TTL_MINUTES,
   JWT_REFRESH_TOKEN_TTL_SECONDS,
 } from '@foxindex/config';
-import type { ApproveUserInput, LoginInput, RegisterInput, ResendVerificationInput, VerifyEmailInput } from '@foxindex/validation';
+import type {
+  ApproveUserInput,
+  ForgotPasswordInput,
+  LoginInput,
+  RegisterInput,
+  ResendVerificationInput,
+  ResetPasswordInput,
+  VerifyEmailInput,
+} from '@foxindex/validation';
 import type IORedis from 'ioredis';
 import { ErrorCode, UserRole, UserStatus } from '@foxindex/types';
 import { AppError, AuthenticationError, NotFoundError, RateLimitedError, ValidationError } from '../../common/errors/app-error';
@@ -42,6 +53,10 @@ const MAX_CODE_ATTEMPTS = 5;
 const MAX_LOGIN_FAILURES = 10;
 const LOGIN_LOCK_SECONDS = 15 * 60;
 const RESEND_COOLDOWN_SECONDS = 60;
+/** Password-reset links: single use, short-lived, one request per email per minute. */
+const RESET_TOKEN_TTL_MINUTES = 60;
+const RESET_COOLDOWN_SECONDS = 60;
+const resetKey = (token: string) => `auth:pwreset:${createHash('sha256').update(token).digest('hex')}`;
 
 export interface RequestMeta {
   userAgent?: string;
@@ -286,6 +301,66 @@ export class AuthService {
 
     const email = accountApprovedEmail(target.name);
     await this.safeSend(target.email, email.subject, email.html);
+  }
+
+  /**
+   * Email a one-time reset link. Always answers the same way (account or not)
+   * so it can't be used to discover which emails are registered. Only the
+   * token's hash is stored, in Redis, for RESET_TOKEN_TTL_MINUTES.
+   */
+  async forgotPassword(input: ForgotPasswordInput): Promise<{ ok: true; cooldownSeconds: number }> {
+    const fresh = await this.redis.set(`auth:pwreset-cooldown:${input.email}`, '1', 'EX', RESET_COOLDOWN_SECONDS, 'NX');
+    if (fresh !== 'OK') {
+      const ttl = await this.redis.ttl(`auth:pwreset-cooldown:${input.email}`);
+      throw new RateLimitedError(`Please wait ${Math.max(ttl, 1)} seconds before requesting another link`);
+    }
+    const user = await this.db.query.users.findFirst({ where: eq(users.email, input.email) });
+    if (!user || user.status === UserStatus.SUSPENDED) {
+      return { ok: true, cooldownSeconds: RESET_COOLDOWN_SECONDS };
+    }
+    if (!smtpConfigured()) {
+      await this.redis.del(`auth:pwreset-cooldown:${input.email}`);
+      throw new AppError(ErrorCode.PROVIDER_ERROR, "Password reset email isn't available right now. Please contact support.", { reason: 'EMAIL_UNAVAILABLE' });
+    }
+    // A newer link replaces any earlier one.
+    const previous = await this.redis.get(`auth:pwreset-user:${user.id}`);
+    if (previous) await this.redis.del(previous);
+    const token = randomBytes(32).toString('base64url');
+    const key = resetKey(token);
+    await this.redis.set(key, user.id, 'EX', RESET_TOKEN_TTL_MINUTES * 60);
+    await this.redis.set(`auth:pwreset-user:${user.id}`, key, 'EX', RESET_TOKEN_TTL_MINUTES * 60);
+    const webOrigin = this.config.get<string>('CORS_ORIGIN') ?? 'http://localhost:3000';
+    const email = passwordResetEmail(user.name, `${webOrigin}/reset-password?token=${token}`, RESET_TOKEN_TTL_MINUTES);
+    if (!(await this.safeSend(user.email, email.subject, email.html))) {
+      await this.redis.del(key, `auth:pwreset-cooldown:${input.email}`);
+      throw new AppError(ErrorCode.PROVIDER_ERROR, "We couldn't send the email right now. Please try again in a few minutes.", { reason: 'EMAIL_UNAVAILABLE' });
+    }
+    await this.auditLog.record({ actorId: user.id, action: 'user.password_reset_requested', targetType: 'user', targetId: user.id });
+    return { ok: true, cooldownSeconds: RESET_COOLDOWN_SECONDS };
+  }
+
+  /** Is this reset link still usable? (Lets the page say "expired" before the user types a password.) */
+  async checkResetToken(token: string): Promise<{ valid: boolean }> {
+    return { valid: Boolean(await this.redis.get(resetKey(token))) };
+  }
+
+  /** Set the new password, burn the link, sign every device out. */
+  async resetPassword(input: ResetPasswordInput, meta: RequestMeta): Promise<{ ok: true }> {
+    const userId = await this.redis.getdel(resetKey(input.token));
+    const user = userId ? await this.db.query.users.findFirst({ where: eq(users.id, userId) }) : undefined;
+    if (!user || user.status === UserStatus.SUSPENDED) {
+      throw new AppError(ErrorCode.VALIDATION_ERROR, 'This reset link has expired or was already used. Request a new one.', { reason: 'RESET_LINK_INVALID' });
+    }
+    const passwordHash = await hashPassword(input.password);
+    await this.db.transaction(async (tx) => {
+      await tx.update(users).set({ passwordHash, updatedAt: new Date() }).where(eq(users.id, user.id));
+      await tx.update(sessions).set({ revokedAt: new Date() }).where(and(eq(sessions.userId, user.id), isNull(sessions.revokedAt)));
+    });
+    await this.redis.del(`auth:pwreset-user:${user.id}`, `auth:login-fail:${user.email}`);
+    await this.auditLog.record({ actorId: user.id, action: 'user.password_reset', targetType: 'user', targetId: user.id, ip: meta.ip });
+    const email = passwordChangedEmail(user.name);
+    await this.safeSend(user.email, email.subject, email.html);
+    return { ok: true };
   }
 
   async login(input: LoginInput, meta: RequestMeta): Promise<{ accessToken: string; refreshToken: string; user: PublicUser }> {

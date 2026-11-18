@@ -58,3 +58,12 @@ export const approveUserSchema = z.preprocess(
   z.object({ startingCredit: z.number().int().min(0).max(100_000).optional() }),
 );
 export type ApproveUserInput = z.infer<typeof approveUserSchema>;
+
+export const forgotPasswordSchema = z.object({ email: emailField });
+export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
+
+export const resetPasswordSchema = z.object({
+  token: z.string().min(20).max(200),
+  password: z.string().min(8, 'Use at least 8 characters').max(255),
+});
+export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;

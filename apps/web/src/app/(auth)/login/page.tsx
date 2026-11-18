@@ -183,9 +183,9 @@ export default function LoginPage() {
             <div className="mb-1">
               <div className="mb-1.5 flex justify-between text-[13px] text-auth-text2">
                 <label htmlFor="password">Password</label>
-                <span className="cursor-not-allowed text-auth-text3" title="Password reset isn't built yet">
+                <Link href="/forgot-password" className="text-auth-text3 hover:text-auth-accent">
                   Forgot password?
-                </span>
+                </Link>
               </div>
               <div className="relative">
                 <input

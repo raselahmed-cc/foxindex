@@ -1,6 +1,10 @@
-import { Body, Controller, Get, HttpCode, Inject, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Inject, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import type { CookieOptions, Request, Response } from 'express';
 import {
+  forgotPasswordSchema,
+  resetPasswordSchema,
+  type ForgotPasswordInput,
+  type ResetPasswordInput,
   loginSchema,
   registerSchema,
   resendVerificationSchema,
@@ -67,6 +71,29 @@ export class AuthController {
   @RateLimit({ scope: 'auth-resend', limit: 10, windowSeconds: 3600 })
   resendVerification(@Body(new ZodValidationPipe(resendVerificationSchema)) body: ResendVerificationInput) {
     return this.auth.resendVerification(body);
+  }
+
+  @Post('forgot-password')
+  @HttpCode(200)
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ scope: 'auth-forgot', limit: 10, windowSeconds: 3600 })
+  forgotPassword(@Body(new ZodValidationPipe(forgotPasswordSchema)) body: ForgotPasswordInput) {
+    return this.auth.forgotPassword(body);
+  }
+
+  @Get('reset-password/check')
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ scope: 'auth-reset-check', limit: 30, windowSeconds: 900 })
+  checkResetToken(@Query('token') token?: string) {
+    return token && token.length >= 20 && token.length <= 200 ? this.auth.checkResetToken(token) : { valid: false };
+  }
+
+  @Post('reset-password')
+  @HttpCode(200)
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ scope: 'auth-reset', limit: 20, windowSeconds: 900 })
+  resetPassword(@Body(new ZodValidationPipe(resetPasswordSchema)) body: ResetPasswordInput, @Req() req: Request) {
+    return this.auth.resetPassword(body, { userAgent: req.headers['user-agent'], ip: req.ip });
   }
 
   @Post('login')

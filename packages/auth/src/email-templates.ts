@@ -29,3 +29,25 @@ export function accountApprovedEmail(name: string): EmailContent {
 <p>Your account has been approved. You can sign in now.</p>`,
   };
 }
+
+const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
+
+export function passwordResetEmail(name: string, link: string, ttlMinutes: number): EmailContent {
+  return {
+    subject: 'Reset your FoxIndex password',
+    html: `<p>Hi ${escapeHtml(name)},</p>
+<p>We got a request to reset the password for your FoxIndex account. Click the button below to choose a new one:</p>
+<p><a href="${escapeHtml(link)}" style="display:inline-block;padding:12px 20px;background:#6b8afd;color:#ffffff;border-radius:8px;text-decoration:none;font-weight:600;">Set a new password</a></p>
+<p style="color:#666;font-size:13px;">Or paste this link into your browser:<br>${escapeHtml(link)}</p>
+<p style="color:#666;font-size:13px;">The link works once and expires in ${ttlMinutes} minutes. If you didn't ask for this, you can ignore this email — your password stays the same.</p>`,
+  };
+}
+
+export function passwordChangedEmail(name: string): EmailContent {
+  return {
+    subject: 'Your FoxIndex password was changed',
+    html: `<p>Hi ${escapeHtml(name)},</p>
+<p>The password for your FoxIndex account was just changed, and every device was signed out.</p>
+<p>If this wasn't you, contact support right away.</p>`,
+  };
+}
