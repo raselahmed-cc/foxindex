@@ -1,8 +1,8 @@
 'use client';
 
 import { io, type Socket } from 'socket.io-client';
-import { apiClient } from './api-client';
-import { getAccessToken, setAccessToken } from './auth-store';
+import { refreshAccessToken } from './api-client';
+import { getAccessToken } from './auth-store';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
 
@@ -27,10 +27,8 @@ function create(): Socket {
   const refreshAndReconnect = () => {
     if (refreshing) return;
     refreshing = true;
-    apiClient
-      .post<{ accessToken: string }>('/auth/refresh')
-      .then((r) => {
-        setAccessToken(r.accessToken);
+    refreshAccessToken()
+      .then(() => {
         if (holders > 0) s.connect();
       })
       .catch(() => undefined)

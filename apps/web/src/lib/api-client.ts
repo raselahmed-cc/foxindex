@@ -1,4 +1,4 @@
-import { getAccessToken } from './auth-store';
+import { getAccessToken, setAccessToken } from './auth-store';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
 
@@ -33,7 +33,32 @@ interface ApiEnvelope<T> {
  * /auth/logout, per its cookie path); the access token, when present, is
  * attached as a Bearer header from the in-memory auth-store.
  */
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+/**
+ * One shared renewal for the whole page. POST /auth/refresh rotates the
+ * refresh cookie (the old one is revoked), so two concurrent calls would make
+ * the loser fail — every caller (requests, the chat socket, session bootstrap)
+ * must go through this function so they all wait on the same request.
+ */
+let refreshPromise: Promise<string> | null = null;
+
+export function refreshAccessToken(): Promise<string> {
+  refreshPromise ??= (async () => {
+    try {
+      const { accessToken } = await request<{ accessToken: string }>('/auth/refresh', { method: 'POST' }, false);
+      setAccessToken(accessToken);
+      return accessToken;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+  return refreshPromise;
+}
+
+/** Access tokens last 15 minutes; a page left open longer renews once on a 401 and retries. */
+const canRenew = (path: string, status: number, code: string | undefined) =>
+  status === 401 && code === 'AUTHENTICATION_ERROR' && !path.startsWith('/auth/') && getAccessToken() !== null;
+
+async function request<T>(path: string, options: RequestInit = {}, retry = true): Promise<T> {
   const accessToken = getAccessToken();
   const response = await fetch(`${API_URL}/api/v1${path}`, {
     ...options,
@@ -46,6 +71,14 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   });
 
   const body = (await response.json().catch(() => undefined)) as ApiEnvelope<T> | undefined;
+
+  if (retry && canRenew(path, response.status, body?.error?.code)) {
+    const renewed = await refreshAccessToken().then(
+      () => true,
+      () => false,
+    );
+    if (renewed) return request<T>(path, options, false);
+  }
 
   if (!body || !body.success) {
     throw new ApiError(

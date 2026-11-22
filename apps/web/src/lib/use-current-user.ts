@@ -2,8 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { apiClient } from './api-client';
-import { getAccessToken, setAccessToken } from './auth-store';
+import { apiClient, refreshAccessToken } from './api-client';
+import { getAccessToken } from './auth-store';
 
 export interface CurrentUser {
   id: string;
@@ -26,8 +26,7 @@ function bootstrapSession(): Promise<CurrentUser> {
   bootstrapPromise ??= (async () => {
     try {
       if (!getAccessToken()) {
-        const { accessToken } = await apiClient.post<{ accessToken: string }>('/auth/refresh');
-        setAccessToken(accessToken);
+        await refreshAccessToken();
       }
       return await apiClient.get<CurrentUser>('/me');
     } finally {
