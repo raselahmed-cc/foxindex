@@ -151,13 +151,19 @@ function BatchDrawer({ batchId, onClose, onRenamed }: { batchId: string | null; 
                 ? 'Indexed'
                 : u.statuses.includes('submitted')
                   ? 'Submitted'
-                  : u.statuses.every((s) => s === 'failed' || s === 'rejected')
-                    ? 'Failed'
-                    : 'Queued';
+                  : u.statuses.length > 0 && u.statuses.every((s) => s === 'rejected')
+                    ? 'Not accepted'
+                    : u.statuses.every((s) => s === 'failed' || s === 'rejected')
+                      ? 'Failed'
+                      : 'Queued';
+              const showReason = (status === 'Failed' || status === 'Not accepted' || status === 'Queued') && u.lastError;
               return (
-                <div key={u.url} className="flex items-center gap-3 border-b border-auth-line px-3 py-2 text-[12.5px] last:border-b-0">
-                  <span className="min-w-0 flex-1 truncate font-mono" title={u.url}>{u.url}</span>
-                  <Pill tone={status === 'Indexed' ? 'ok' : status === 'Submitted' ? 'info' : status === 'Failed' ? 'bad' : 'muted'}>{status}</Pill>
+                <div key={u.url} className="border-b border-auth-line px-3 py-2 text-[12.5px] last:border-b-0">
+                  <div className="flex items-center gap-3">
+                    <span className="min-w-0 flex-1 truncate font-mono" title={u.url}>{u.url}</span>
+                    <Pill tone={status === 'Indexed' ? 'ok' : status === 'Submitted' ? 'info' : status === 'Failed' || status === 'Not accepted' ? 'bad' : 'muted'}>{status}</Pill>
+                  </div>
+                  {showReason && <p className="mt-1 text-[12px] leading-snug text-auth-bad">{u.lastError}</p>}
                 </div>
               );
             })}
