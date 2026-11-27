@@ -40,6 +40,7 @@ function fakeRedis() {
       return v;
     },
     expire: async () => 1,
+    del: async (...keys: string[]) => keys.filter((k) => store.delete(k)).length,
     set: async (k: string, v: string, ...args: unknown[]) => {
       if (args.includes('NX') && store.has(k)) return null;
       store.set(k, v);
@@ -140,6 +141,7 @@ describe.skipIf(!DATABASE_URL)('processBatch (Postgres)', () => {
     const r = await processBatch(deps(), batchId, { finalAttempt: false });
     expect(r).toMatchObject({ submitted: 4, failed: 0, retrying: 0, done: true });
     expect((await statuses(batchId)).every((s) => s.status === 'submitted' && s.attempts === 1)).toBe(true);
+    expect(Number(redis.store.get(`lastused:gsa:${saId}`))).toBeGreaterThan(0);
     await processBatch(deps(), batchId, { finalAttempt: false });
     const notes = await db.select().from(notifications).where(eq(notifications.userId, userId));
     expect(notes.filter((n) => n.type === 'batch.done')).toHaveLength(1);
@@ -197,6 +199,9 @@ describe.skipIf(!DATABASE_URL)('processBatch (Postgres)', () => {
     expect(await balance()).toBe(before + 3);
     const [s] = await statuses(batchId);
     expect(s.lastError).toContain('Refunded (technical error)');
+    // The admin panel shows the account as Key rejected, with Google's reason.
+    expect(redis.store.get(`keyrejected:gsa:${saId}`)).toContain('invalid_grant');
+    expect([...redis.store.keys()].some((k) => k.startsWith(`errors:gsa:${saId}:`))).toBe(true);
   });
 
   it('waits (without spending attempts) when Google quota is exhausted', async () => {

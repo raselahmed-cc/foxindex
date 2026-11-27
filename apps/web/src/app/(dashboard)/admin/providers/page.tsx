@@ -162,8 +162,8 @@ function AddServiceAccountModal({ open, onClose, onSaved }: { open: boolean; onC
     setBusy(true);
     setError(null);
     try {
-      await apiClient.post('/admin/service-accounts', { keyJson, dailyQuota: Number(quota) || 200 });
-      toast('Service account added — its private key is stored encrypted');
+      const res = await apiClient.post<{ replaced: boolean }>('/admin/service-accounts', { keyJson, dailyQuota: Number(quota) || 200 });
+      toast(res.replaced ? 'Google accepted the new key — it replaced the old one' : 'Google accepted the key — service account added');
       setKeyJson('');
       onSaved();
     } catch (e) {
@@ -175,7 +175,7 @@ function AddServiceAccountModal({ open, onClose, onSaved }: { open: boolean; onC
 
   return (
     <Modal open={open} onClose={onClose} title="Add Google service account" footer={<><Button onClick={onClose}>Cancel</Button><Button variant="primary" loading={busy} disabled={keyJson.length < 20} onClick={() => void save()}>Add account</Button></>}>
-      <Field label="Key file (JSON)" hint="Google Cloud → IAM → Service accounts → Keys → Add key → JSON. Add the account as an owner in Search Console.">
+      <Field label="Key file (JSON)" hint="Google Cloud → IAM → Service accounts → Keys → Add key → JSON. FoxIndex checks the key with Google before saving. Adding a new key for an account that's already listed replaces its old key.">
         <Textarea mono className="min-h-40 text-[11.5px]" placeholder='{ "type": "service_account", "project_id": "…", "private_key": "…", "client_email": "…" }' value={keyJson} onChange={(e) => setKeyJson(e.target.value)} />
       </Field>
       <Field label="Daily quota" hint="Google's default is 200 publish requests per day per project." className="mb-0">
@@ -190,6 +190,7 @@ const HEALTH: Record<ServiceAccount['health'], { tone: Tone; label: string }> = 
   healthy: { tone: 'ok', label: 'Healthy' },
   near_quota: { tone: 'warn', label: 'Near quota' },
   errors: { tone: 'bad', label: 'Errors' },
+  key_rejected: { tone: 'bad', label: 'Key rejected' },
   paused: { tone: 'muted', label: 'Paused' },
 };
 
@@ -254,6 +255,20 @@ export default function ProvidersPage() {
       void providers.reload();
     } catch (e) {
       toast(errorMessage(e), 'bad');
+    }
+  }
+
+  const [testing, setTesting] = useState<string | null>(null);
+  async function testAccount(a: ServiceAccount) {
+    setTesting(a.id);
+    try {
+      const r = await apiClient.post<{ ok: boolean; message: string }>(`/admin/service-accounts/${a.id}/test`);
+      toast(r.message, r.ok ? undefined : 'bad');
+      void accounts.reload();
+    } catch (e) {
+      toast(errorMessage(e), 'bad');
+    } finally {
+      setTesting(null);
     }
   }
 
@@ -351,13 +366,23 @@ export default function ProvidersPage() {
             <Table head={['Account', 'Project', 'Used today', 'Errors 24h', 'Last used', 'Status', '']}>
               {(accounts.data ?? []).map((a) => (
                 <tr key={a.id}>
-                  <td className="max-w-[220px] truncate font-mono text-[12.5px]" title={a.clientEmail}>{a.clientEmail}</td>
+                  <td className="max-w-[260px]">
+                    <div className="truncate font-mono text-[12.5px]" title={a.clientEmail}>{a.clientEmail}</div>
+                    {a.lastError && (
+                      <div className="mt-0.5 line-clamp-2 text-[11.5px] whitespace-normal text-auth-bad" title={a.lastError}>
+                        {a.lastError}
+                      </div>
+                    )}
+                  </td>
                   <td className="text-auth-text3">{a.gcpProjectId}</td>
                   <td><QuotaBar used={a.usedToday} quota={a.dailyQuota} /></td>
                   <td className={cn('font-mono', a.errors24h > 0 && 'text-auth-bad')}>{a.errors24h}</td>
                   <td className="whitespace-nowrap text-auth-text3">{relativeTime(a.lastUsedAt)}</td>
                   <td><Pill tone={HEALTH[a.health].tone}>{HEALTH[a.health].label}</Pill></td>
-                  <td className="text-right"><Button variant="link" onClick={() => void toggleAccount(a)}>{a.isActive ? 'Pause' : 'Resume'}</Button></td>
+                  <td className="text-right whitespace-nowrap">
+                    <Button variant="link" disabled={testing === a.id} onClick={() => void testAccount(a)}>{testing === a.id ? 'Testing…' : 'Test'}</Button>
+                    <Button variant="link" className="ml-3" onClick={() => void toggleAccount(a)}>{a.isActive ? 'Pause' : 'Resume'}</Button>
+                  </td>
                 </tr>
               ))}
             </Table>

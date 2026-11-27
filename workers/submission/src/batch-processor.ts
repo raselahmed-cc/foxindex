@@ -222,6 +222,33 @@ async function submitGoogle(deps: ProcessorDeps, rows: PendingRow[]): Promise<{ 
   return { outcomes: [...viaConnection, ...viaAccounts.outcomes], noAccounts: viaAccounts.noAccounts };
 }
 
+/**
+ * Per-account health for Admin → Indexing providers (read by the API's listServiceAccounts):
+ * last success, errors today, last error, and whether Google refused the key itself.
+ * Best-effort — bookkeeping must never break a submission.
+ */
+async function noteAccount(deps: ProcessorDeps, acctId: string, day: string, result: { kind: string; status?: number | null; message?: string }): Promise<void> {
+  try {
+    const r = deps.redis;
+    if (result.kind === 'ok') {
+      await r.set(`lastused:gsa:${acctId}`, String((deps.now?.() ?? new Date()).getTime()));
+      await r.del(`keyrejected:gsa:${acctId}`);
+      return;
+    }
+    // A 403 "not an owner" is about the customer's site, not this account.
+    if (result.kind === 'permission_denied' && result.status === 403) return;
+    if (result.kind === 'quota_exhausted' || result.kind === 'invalid_url') return;
+    const errKey = `errors:gsa:${acctId}:${day}`;
+    if ((await r.incr(errKey)) === 1) await r.expire(errKey, 2 * 86_400);
+    await r.set(`lasterror:gsa:${acctId}`, (result.message ?? 'Unknown error').slice(0, 300), 'EX', 7 * 86_400);
+    if (result.kind === 'permission_denied') {
+      await r.set(`keyrejected:gsa:${acctId}`, (result.message ?? 'Google refused this key').slice(0, 300), 'EX', 30 * 86_400);
+    }
+  } catch {
+    /* stats only */
+  }
+}
+
 async function submitGoogleServiceAccounts(deps: ProcessorDeps, rows: PendingRow[]): Promise<{ outcomes: Outcome[]; noAccounts: boolean }> {
   const accounts = await loadAccounts(deps);
   if (accounts.length === 0) {
@@ -254,6 +281,7 @@ async function submitGoogleServiceAccounts(deps: ProcessorDeps, rows: PendingRow
         continue;
       }
       const result = await deps.google.publish(row.url, acct);
+      await noteAccount(deps, acct.id, day, result);
       switch (result.kind) {
         case 'ok':
           await deps.redis.incr(`quota:provider:${row.providerId}:${day}`);
@@ -279,7 +307,7 @@ async function submitGoogleServiceAccounts(deps: ProcessorDeps, rows: PendingRow
     // Accounts still out of quota today might own the property — wait for them.
     if (skippedForQuota) return { id: row.id, status: 'wait', error: 'Waiting for Google quota to reset' };
     if (accounts.every((a) => unusable.has(a.id))) {
-      return { id: row.id, status: 'failed', error: 'Google rejected every service account key — check them under Indexing providers' };
+      return { id: row.id, status: 'failed', error: `Google refused FoxIndex's service account key, so this URL couldn't be sent to Google. Admin: replace the key under Indexing providers. (${denied[0] ?? 'key rejected'})` };
     }
     return { id: row.id, status: 'rejected', error: `Rejected by Google: FoxIndex can't submit for this site yet. On the Sites page, connect your Google Search Console (one click) or add FoxIndex as an owner, then resubmit. (${denied[0] ?? 'permission denied'})` };
   }

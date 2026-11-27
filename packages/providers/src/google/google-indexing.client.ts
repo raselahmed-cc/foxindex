@@ -130,6 +130,27 @@ export class GoogleIndexingClient {
     return body.access_token;
   }
 
+  /**
+   * Ask Google for a fresh token with this key. `keyRejected` means the key
+   * itself is unusable (deleted/disabled in Google Cloud, or unreadable) — as
+   * opposed to Google being unreachable right now.
+   */
+  async checkKey(sa: GoogleServiceAccount): Promise<{ ok: true } | { ok: false; keyRejected: boolean; status: number | null; message: string }> {
+    this.tokens.delete(sa.id);
+    try {
+      signServiceAccountJwt(sa, this.tokenUrl, Math.floor(this.now() / 1000));
+    } catch {
+      return { ok: false, keyRejected: true, status: null, message: "The private key in this file can't be read — download a new JSON key" };
+    }
+    try {
+      await this.accessToken(sa);
+      return { ok: true };
+    } catch (error) {
+      const status = error instanceof GoogleAuthError ? error.status : null;
+      return { ok: false, keyRejected: status === 400 || status === 401, status, message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   /** Service-account token, or the outcome to report when the account can't be used. */
   private async tokenFor(sa: GoogleServiceAccount): Promise<{ token: string } | { kind: 'permission_denied' | 'retryable'; status: number | null; message: string }> {
     try {

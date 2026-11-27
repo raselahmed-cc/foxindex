@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Inject, Param, ParseUUIDPipe, Patch, Post, Put, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Inject, Param, ParseUUIDPipe, Patch, Post, Put, Query, UseGuards } from '@nestjs/common';
 import {
   auditLogQuerySchema,
   createServiceAccountSchema,
@@ -94,6 +94,13 @@ export class PlatformController {
   @Roles(UserRole.SUPERADMIN)
   addServiceAccount(@CurrentUser() actor: Actor, @Body(new ZodValidationPipe(createServiceAccountSchema)) body: CreateServiceAccountInput) {
     return this.providers.addServiceAccount(actor.id, body);
+  }
+
+  @Post('service-accounts/:id/test')
+  @HttpCode(200)
+  @Roles(UserRole.SUPERADMIN)
+  testServiceAccount(@Param('id', ParseUUIDPipe) id: string) {
+    return this.providers.testServiceAccount(id);
   }
 
   @Patch('service-accounts/:id')

@@ -9,8 +9,10 @@ import type {
   UpdateServiceAccountInput,
   UpsertProviderInput,
 } from '@foxindex/validation';
-import { NotFoundError, ValidationError } from '../../common/errors/app-error';
-import { encryptSecret } from '../../common/crypto/secret-box';
+import { GoogleIndexingClient } from '@foxindex/providers';
+import { AppError, NotFoundError, ValidationError } from '../../common/errors/app-error';
+import { decryptSecret, encryptSecret } from '../../common/crypto/secret-box';
+import { ErrorCode } from '@foxindex/types';
 import { DATABASE } from '../../database/database.module';
 import { REDIS_CONNECTION } from '../../redis/redis.module';
 import { AuditLogService } from '../audit-logs/audit-log.service';
@@ -41,6 +43,9 @@ export class ProvidersService {
     @Inject(ConfigService) private readonly config: ConfigService,
     @Inject(AuditLogService) private readonly auditLog: AuditLogService,
   ) {}
+
+  /** Replaceable in tests. */
+  google: Pick<GoogleIndexingClient, 'checkKey'> = new GoogleIndexingClient();
 
   private secret(): string {
     return this.config.getOrThrow<string>('ENCRYPTION_KEY');
@@ -170,14 +175,21 @@ export class ProvidersService {
     const dayKeys = rows.map((r) => `quota:gsa:${r.id}:${today()}`);
     const errKeys = rows.map((r) => `errors:gsa:${r.id}:${today()}`);
     const lastKeys = rows.map((r) => `lastused:gsa:${r.id}`);
-    const [used, errors, last] = rows.length
-      ? await Promise.all([this.redis.mget(dayKeys), this.redis.mget(errKeys), this.redis.mget(lastKeys)])
-      : [[], [], []];
+    const [used, errors, last, rejected, lastErr] = rows.length
+      ? await Promise.all([
+          this.redis.mget(dayKeys),
+          this.redis.mget(errKeys),
+          this.redis.mget(lastKeys),
+          this.redis.mget(rows.map((r) => `keyrejected:gsa:${r.id}`)),
+          this.redis.mget(rows.map((r) => `lasterror:gsa:${r.id}`)),
+        ])
+      : [[], [], [], [], []];
 
     return rows.map((r, i) => {
       const usedToday = Number(used[i] ?? 0);
       const errors24h = Number(errors[i] ?? 0);
-      const health = !r.isActive ? 'paused' : errors24h >= 5 ? 'errors' : usedToday >= r.dailyQuota * 0.9 ? 'near_quota' : 'healthy';
+      const keyRejected = rejected[i] ?? null;
+      const health = !r.isActive ? 'paused' : keyRejected ? 'key_rejected' : errors24h >= 5 ? 'errors' : usedToday >= r.dailyQuota * 0.9 ? 'near_quota' : 'healthy';
       return {
         id: r.id,
         label: r.label,
@@ -189,6 +201,7 @@ export class ProvidersService {
         lastUsedAt: last[i] ? new Date(Number(last[i])).toISOString() : null,
         isActive: r.isActive,
         health,
+        lastError: keyRejected ?? lastErr[i] ?? null,
       };
     });
   }
@@ -203,8 +216,20 @@ export class ProvidersService {
     if (parsed.type !== 'service_account' || !parsed.client_email || !parsed.private_key || !parsed.project_id) {
       throw new ValidationError('Key file must be a Google service account key (type, client_email, private_key, project_id)', { reason: 'INVALID_KEY_JSON' });
     }
+    // Ask Google before saving, so a deleted or broken key is caught here instead of failing customers' URLs.
+    await this.assertKeyWorks(parsed.client_email, parsed.private_key);
+
     const exists = await this.db.query.googleServiceAccounts.findFirst({ where: eq(googleServiceAccounts.clientEmail, parsed.client_email) });
-    if (exists) throw new ValidationError('That service account is already added', { reason: 'DUPLICATE' });
+    if (exists) {
+      // Same account, new key (e.g. the old one was deleted in Google Cloud): replace it in place.
+      await this.db
+        .update(googleServiceAccounts)
+        .set({ privateKeyEncrypted: encryptSecret(parsed.private_key, this.secret()), gcpProjectId: parsed.project_id, dailyQuota: input.dailyQuota, isActive: true })
+        .where(eq(googleServiceAccounts.id, exists.id));
+      await this.redis.del(`keyrejected:gsa:${exists.id}`, `lasterror:gsa:${exists.id}`);
+      await this.auditLog.record({ actorId, action: 'gsa.replace_key', targetType: 'google_service_account', targetId: exists.id, metadata: { clientEmail: parsed.client_email } });
+      return { id: exists.id, replaced: true };
+    }
 
     const [row] = await this.db
       .insert(googleServiceAccounts)
@@ -217,7 +242,38 @@ export class ProvidersService {
       })
       .returning({ id: googleServiceAccounts.id });
     await this.auditLog.record({ actorId, action: 'gsa.create', targetType: 'google_service_account', targetId: row.id, metadata: { clientEmail: parsed.client_email } });
-    return row;
+    return { id: row.id, replaced: false };
+  }
+
+  private async assertKeyWorks(clientEmail: string, privateKey: string): Promise<void> {
+    const check = await this.google.checkKey({ id: `probe:${clientEmail}`, clientEmail, privateKey });
+    if (check.ok) return;
+    if (check.keyRejected) {
+      throw new ValidationError(`Google refused this key (${check.message}). If you deleted it in Google Cloud, create a new JSON key and paste that one.`, { reason: 'KEY_REJECTED' });
+    }
+    throw new AppError(ErrorCode.PROVIDER_ERROR, `Couldn't reach Google to check this key (${check.message}). Please try again in a minute.`, { reason: 'GOOGLE_UNREACHABLE' });
+  }
+
+  /** "Test" button: confirm the stored key still works with Google, and update the account's health. */
+  async testServiceAccount(id: string): Promise<{ ok: boolean; message: string }> {
+    const row = await this.db.query.googleServiceAccounts.findFirst({ where: eq(googleServiceAccounts.id, id) });
+    if (!row) throw new NotFoundError('Service account');
+    let privateKey: string;
+    try {
+      privateKey = decryptSecret(row.privateKeyEncrypted, this.secret());
+    } catch {
+      return { ok: false, message: "The stored key can't be decrypted on this server — add the key again" };
+    }
+    const check = await this.google.checkKey({ id: `probe:${row.id}`, clientEmail: row.clientEmail, privateKey });
+    if (check.ok) {
+      await this.redis.del(`keyrejected:gsa:${row.id}`, `lasterror:gsa:${row.id}`);
+      return { ok: true, message: 'Google accepted the key — this account is ready to submit URLs' };
+    }
+    if (check.keyRejected) {
+      await this.redis.set(`keyrejected:gsa:${row.id}`, `Google refused this key: ${check.message}`.slice(0, 300), 'EX', 30 * 86_400);
+      return { ok: false, message: `Google refused this key (${check.message}). Create a new JSON key in Google Cloud and add it here — it replaces this one.` };
+    }
+    return { ok: false, message: `Couldn't reach Google right now (${check.message}). Try again in a minute.` };
   }
 
   async updateServiceAccount(actorId: string, id: string, input: UpdateServiceAccountInput) {

@@ -63,3 +63,26 @@ describe('GoogleIndexingClient.publish', () => {
     expect(await c.publish('u', sa)).toMatchObject({ kind: 'permission_denied', message: expect.stringContaining('Invalid JWT Signature') });
   });
 });
+
+describe('checkKey', () => {
+  it('accepts a working key', async () => {
+    const { c } = client([]);
+    expect(await c.checkKey(sa)).toEqual({ ok: true });
+  });
+
+  it('flags a key Google refuses (e.g. deleted in Google Cloud)', async () => {
+    const { c } = client([], json(400, { error: 'invalid_grant', error_description: 'Invalid JWT Signature.' }));
+    expect(await c.checkKey(sa)).toMatchObject({ ok: false, keyRejected: true, status: 400 });
+  });
+
+  it('flags an unreadable private key without calling Google', async () => {
+    const { c, calls } = client([]);
+    expect(await c.checkKey({ ...sa, privateKey: 'not a key' })).toMatchObject({ ok: false, keyRejected: true });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('separates "Google unreachable" from a bad key', async () => {
+    const { c } = client([], json(503, { error: 'backendError' }));
+    expect(await c.checkKey(sa)).toMatchObject({ ok: false, keyRejected: false, status: 503 });
+  });
+});

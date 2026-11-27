@@ -232,7 +232,9 @@ export interface ServiceAccount {
   errors24h: number;
   lastUsedAt: string | null;
   isActive: boolean;
-  health: 'healthy' | 'near_quota' | 'errors' | 'paused';
+  health: 'healthy' | 'near_quota' | 'errors' | 'key_rejected' | 'paused';
+  /** Google's last complaint about this account (key refused, outage), if any. */
+  lastError: string | null;
 }
 
 export interface AuditEvent {
